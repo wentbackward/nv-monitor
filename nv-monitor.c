@@ -1394,8 +1394,15 @@ static void read_rdma_ports(void) {
 static int   prom_sock = -1;
 static pthread_t prom_thread;
 
-#define PROM_BYTES_PER_GPU 512  /* estimated Prometheus output per GPU */
-#define PROM_BASE_SIZE 8192     /* base buffer for CPU/memory/system metrics */
+/* Buffer sizing. The buffer is allocated once, when the server thread
+ * starts, so it has to hold the largest output this host can produce: every
+ * variable-length section below is budgeted at its hard cap. */
+#define PROM_BASE_SIZE 8192     /* HELP/TYPE text and the scalar metrics */
+#define PROM_BYTES_PER_CPU 80   /* one nv_cpu_usage_percent line */
+#define PROM_BYTES_PER_GPU 1024 /* nv_gpu_info (name[96]) + 13 metric lines */
+#define PROM_MAX_DISKS 64       /* mounts reported by the nv_disk_* metrics */
+#define PROM_BYTES_PER_DISK 1536 /* 3 lines: mount[256] + device[128] + fstype[32] + value */
+#define PROM_BYTES_PER_RDMA_PORT 1536 /* 7 lines: device[64], plus state[32] + rate[32] once */
 
 typedef struct {
     int      valid;
@@ -1417,14 +1424,15 @@ static int      prom_buf_size = 0;
 static char    *prom_body = NULL;
 static PromGpu *prom_gpus = NULL;
 
-/* Format all metrics into buf. Returns bytes written. */
+/* Format all metrics into buf. Returns bytes written, or -1 if the output
+ * does not fit: a truncated exposition must never be served as complete. */
 static int format_metrics(char *buf, int buflen) {
     int off = 0;
 
     #define PM(...) do { \
         int _n = snprintf(buf + off, (size_t)(buflen - off), __VA_ARGS__); \
         if (_n > 0) { \
-            if (_n >= buflen - off) { off = buflen - 1; goto pm_done; } \
+            if (_n >= buflen - off) { off = -1; goto pm_done; } \
             off += _n; \
         } \
     } while(0)
@@ -1540,13 +1548,13 @@ static int format_metrics(char *buf, int buflen) {
             unsigned long long total;
             unsigned long long avail;
             unsigned long long used;
-        } disks[64];
+        } disks[PROM_MAX_DISKS];
         int n_disks = 0;
 
         FILE *mf = setmntent("/proc/mounts", "r");
         if (mf) {
             struct mntent *me;
-            while ((me = getmntent(mf)) != NULL && n_disks < 64) {
+            while ((me = getmntent(mf)) != NULL && n_disks < PROM_MAX_DISKS) {
                 /* Skip pseudo / virtual filesystems */
                 if (strcmp(me->mnt_type, "tmpfs") == 0 ||
                     strcmp(me->mnt_type, "devtmpfs") == 0 ||
@@ -1845,6 +1853,15 @@ static void prom_handle(int fd) {
     if (strstr(req, "GET /metrics")) {
         if (!prom_body) return;
         int bodylen = format_metrics(prom_body, prom_buf_size);
+        if (bodylen < 0) {
+            static const char resp_500[] =
+                "HTTP/1.1 500 Internal Server Error\r\n"
+                "Content-Type: text/plain\r\n"
+                "Connection: close\r\n\r\n"
+                "Metrics output exceeds the exporter buffer\n";
+            send(fd, resp_500, sizeof(resp_500) - 1, MSG_NOSIGNAL);
+            return;
+        }
 
         char hdr[128];
         int hlen = snprintf(hdr, sizeof(hdr),
@@ -1873,7 +1890,9 @@ static void *prom_server(void *arg) {
     (void)arg;
     /* Pre-allocate buffers once for the lifetime of the thread */
     prom_buf_size = PROM_BASE_SIZE + (gpu_count * PROM_BYTES_PER_GPU) +
-                    (num_cpus * 80);
+                    (num_cpus * PROM_BYTES_PER_CPU) +
+                    (PROM_MAX_DISKS * PROM_BYTES_PER_DISK) +
+                    (MAX_RDMA_PORTS * PROM_BYTES_PER_RDMA_PORT);
     prom_body = malloc(prom_buf_size);
     prom_gpus = calloc(gpu_count > 0 ? gpu_count : 1, sizeof(PromGpu));
 
